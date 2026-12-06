@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -104,6 +105,7 @@ type Parser struct {
 	trace     bool
 	indent    int
 	traceOut  io.Writer
+	nestLev   int
 }
 
 // NewParser creates a Parser.
@@ -160,12 +162,14 @@ func (p *Parser) parseExpr() Expr {
 		defer untracep(tracep(p, "Expression"))
 	}
 
+	p.incNestLev()
 	expr := p.parseBinaryExpr(token.LowestPrec + 1)
 
 	// ternary conditional expression
 	if p.token == token.Question {
-		return p.parseCondExpr(expr)
+		expr = p.parseCondExpr(expr)
 	}
+	p.nestLev--
 	return expr
 }
 
@@ -176,14 +180,19 @@ func (p *Parser) parseBinaryExpr(prec1 int) Expr {
 
 	x := p.parseUnaryExpr()
 
+	// each link nests the chain one level deeper on its left
+	links := 0
 	for {
 		op, prec := p.token, p.token.Precedence()
 		if prec < prec1 {
+			p.nestLev -= links
 			return x
 		}
 
 		pos := p.expect(op)
 
+		p.incNestLev()
+		links++
 		y := p.parseBinaryExpr(prec + 1)
 
 		x = &BinaryExpr{
@@ -219,7 +228,9 @@ func (p *Parser) parseUnaryExpr() Expr {
 	case token.Add, token.Sub, token.Not, token.Xor:
 		pos, op := p.pos, p.token
 		p.next()
+		p.incNestLev()
 		x := p.parseUnaryExpr()
+		p.nestLev--
 		return &UnaryExpr{
 			Token:    op,
 			TokenPos: pos,
@@ -236,6 +247,8 @@ func (p *Parser) parsePrimaryExpr() Expr {
 
 	x := p.parseOperand()
 
+	// each selector, index or call nests the chain one level deeper
+	links := 0
 L:
 	for {
 		switch p.token {
@@ -249,6 +262,7 @@ L:
 				pos := p.pos
 				p.errorExpected(pos, "selector")
 				p.advance(stmtStart)
+				p.nestLev -= links
 				return &BadExpr{From: pos, To: p.pos}
 			}
 		case token.LBrack:
@@ -258,7 +272,10 @@ L:
 		default:
 			break L
 		}
+		p.incNestLev()
+		links++
 	}
+	p.nestLev -= links
 	return x
 }
 
@@ -377,7 +394,7 @@ func (p *Parser) parseOperand() Expr {
 		return p.parseIdent()
 	case token.Int:
 		v, err := strconv.ParseInt(p.tokenLit, 0, 64)
-		if err == strconv.ErrRange {
+		if errors.Is(err, strconv.ErrRange) {
 			p.error(p.pos, "number out of range")
 		} else if err != nil {
 			p.error(p.pos, "invalid integer")
@@ -392,7 +409,7 @@ func (p *Parser) parseOperand() Expr {
 
 	case token.Float:
 		v, err := strconv.ParseFloat(p.tokenLit, 64)
-		if err == strconv.ErrRange {
+		if errors.Is(err, strconv.ErrRange) {
 			p.error(p.pos, "number out of range")
 		} else if err != nil {
 			p.error(p.pos, "invalid float")
@@ -604,7 +621,9 @@ func (p *Parser) parseBody() *BlockStmt {
 	}
 
 	lbrace := p.expect(token.LBrace)
+	p.incNestLev()
 	list := p.parseStmtList()
+	p.nestLev--
 	rbrace := p.expect(token.RBrace)
 	return &BlockStmt{
 		LBrace: lbrace,
@@ -791,6 +810,8 @@ func (p *Parser) parseBranchStmt(tok token.Token) Stmt {
 
 	var label *Ident
 	if p.token == token.Ident {
+		// the compiler has no labels, so `break outer` would act as `break`
+		p.error(p.pos, "labels are not supported")
 		label = p.parseIdent()
 	}
 	p.expectSemi()
@@ -816,7 +837,9 @@ func (p *Parser) parseIfStmt() Stmt {
 
 		switch p.token {
 		case token.If:
+			p.incNestLev()
 			elseStmt = p.parseIfStmt()
+			p.nestLev--
 		case token.LBrace:
 			elseStmt = p.parseBlockStmt()
 			p.expectSemi()
@@ -842,7 +865,9 @@ func (p *Parser) parseBlockStmt() *BlockStmt {
 	}
 
 	lbrace := p.expect(token.LBrace)
+	p.incNestLev()
 	list := p.parseStmtList()
+	p.nestLev--
 	rbrace := p.expect(token.RBrace)
 	return &BlockStmt{
 		LBrace: lbrace,
@@ -984,6 +1009,10 @@ func (p *Parser) parseSimpleStmt(forIn bool) Stmt {
 					p.errorExpected(x[1].Pos(), "identifier")
 					value = &Ident{Name: "_", NamePos: x[1].Pos()}
 				}
+			default:
+				p.errorExpected(x[2].Pos(), "'in'")
+				key = &Ident{Name: "_", NamePos: x[0].Pos()}
+				value = &Ident{Name: "_", NamePos: x[0].Pos()}
 			}
 			return &ForInStmt{
 				Key:      key,
@@ -1126,6 +1155,24 @@ func (p *Parser) advance(to map[token.Token]bool) {
 			}
 		}
 	}
+}
+
+// maxNestLev is how deep expressions and statements may nest. The parser
+// and the compiler recurse once per level, and past Go's stack limit the
+// overflow is fatal, which no recover catches.
+const maxNestLev = 10000
+
+func (p *Parser) incNestLev() {
+	p.nestLev++
+	if p.nestLev > maxNestLev {
+		p.nestedTooDeep()
+	}
+}
+
+func (p *Parser) nestedTooDeep() {
+	// not p.error, which drops a second error on the same line
+	p.errors.Add(p.file.Position(p.pos), "exceeded max nesting depth")
+	panic(bailout{})
 }
 
 func (p *Parser) error(pos Pos, msg string) {

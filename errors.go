@@ -28,6 +28,9 @@ var (
 	// ErrInvalidOperator represents an error for invalid operator usage.
 	ErrInvalidOperator = errors.New("invalid operator")
 
+	// ErrDivisionByZero is an error where an integer is divided by zero.
+	ErrDivisionByZero = errors.New("division by zero")
+
 	// ErrWrongNumArguments represents a wrong number of arguments error.
 	ErrWrongNumArguments = errors.New("wrong number of arguments")
 
@@ -49,6 +52,11 @@ var (
 	// ErrNotImplemented is an error where an Object has not implemented a
 	// required method.
 	ErrNotImplemented = errors.New("not implemented")
+
+	// ErrCompiledFunctionCall is an error where Go code calls a compiled
+	// function, which only the VM can run.
+	ErrCompiledFunctionCall = errors.New(
+		"a compiled function cannot be called from Go")
 
 	// ErrInvalidRangeStep is an error where the step parameter is less than or equal to 0 when using builtin range function.
 	ErrInvalidRangeStep = errors.New("range step must be greater than 0")

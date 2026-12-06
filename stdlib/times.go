@@ -2,6 +2,8 @@ package stdlib
 
 import (
 	"time"
+	// Embed IANA timezone database for environments without local zoneinfo.
+	_ "time/tzdata"
 
 	"github.com/d5/tengo/v2"
 )
@@ -779,7 +781,7 @@ func timesBefore(args ...tengo.Object) (ret tengo.Object, err error) {
 		err = tengo.ErrInvalidArgumentType{
 			Name:     "second",
 			Expected: "time(compatible)",
-			Found:    args[0].TypeName(),
+			Found:    args[1].TypeName(),
 		}
 		return
 	}

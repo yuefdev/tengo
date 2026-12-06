@@ -2,9 +2,13 @@ package stdlib_test
 
 import (
 	"regexp"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/d5/tengo/v2"
+	"github.com/d5/tengo/v2/require"
 )
 
 func TestTextRE(t *testing.T) {
@@ -249,6 +253,19 @@ func TestReplaceLimit(t *testing.T) {
 	module(t, "text").call("replace", "123456789012", "012", "xyzz", -1).
 		expectError()
 
+	// the result is checked before its buffer is allocated
+	tengo.MaxStringLen = 1 << 20
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	module(t, "text").
+		call("replace", strings.Repeat("a", 1<<10), "a",
+			strings.Repeat("b", 1<<20), -1).
+		expectError()
+	runtime.ReadMemStats(&after)
+	require.True(t, after.TotalAlloc-before.TotalAlloc < 256<<20,
+		"allocated %d bytes", after.TotalAlloc-before.TotalAlloc)
+	tengo.MaxStringLen = 12
+
 	module(t, "text").call("re_replace", "1", "123456789012", "x").
 		expect("x234567890x2")
 	module(t, "text").call("re_replace", "12", "123456789012", "x").
@@ -261,6 +278,22 @@ func TestReplaceLimit(t *testing.T) {
 		expect("213456789021")
 	module(t, "text").call("re_replace", "(1)(2)", "123456789012", "${2}${1}x").
 		expectError()
+}
+
+func TestArgumentNames(t *testing.T) {
+	// a type error names the bad argument and its own type
+	for _, fn := range []string{"compare", "split"} {
+		res := module(t, "text").call(fn, "a", tengo.UndefinedValue)
+		e, ok := res.e.(tengo.ErrInvalidArgumentType)
+		require.True(t, ok, res.e)
+		require.Equal(t, "second", e.Name, fn)
+		require.Equal(t, "undefined", e.Found, fn)
+	}
+	res := module(t, "times").call("before", time.Now(), tengo.UndefinedValue)
+	e, ok := res.e.(tengo.ErrInvalidArgumentType)
+	require.True(t, ok, res.e)
+	require.Equal(t, "second", e.Name)
+	require.Equal(t, "undefined", e.Found)
 }
 
 func TestTextRepeat(t *testing.T) {
@@ -276,6 +309,29 @@ func TestTextRepeat(t *testing.T) {
 		expect("111111111111")
 	module(t, "text").call("repeat", "1", "13").
 		expectError()
+	module(t, "text").call("repeat", "1", -1).
+		expectError()
+	module(t, "text").call("repeat", "1", 0).
+		expect("")
+}
+
+func TestTextFormatFloatBits(t *testing.T) {
+	module(t, "text").call("format_float", 1.5, "f", 2, 32).expect("1.50")
+	for _, bits := range []int{0, 16, 128} {
+		module(t, "text").call("format_float", 1.5, "f", 2, bits).
+			expectError()
+	}
+}
+
+func TestTextFormatFloatLimit(t *testing.T) {
+	curMaxStringLen := tengo.MaxStringLen
+	defer func() { tengo.MaxStringLen = curMaxStringLen }()
+	tengo.MaxStringLen = 12
+
+	module(t, "text").call("format_float", 1.5, "f", 2, 64).expect("1.50")
+	module(t, "text").call("format_float", 1.5, "f", 11, 64).expectError()
+	// FormatFloat would build a terabyte of zeros before any check
+	module(t, "text").call("format_float", 1.5, "f", 1<<40, 64).expectError()
 }
 
 func TestSubstr(t *testing.T) {
@@ -309,4 +365,138 @@ func TestPadPartialPattern(t *testing.T) {
 	module(t, "text").call("pad_right", "", 3, "+-").expect("+-+")
 	module(t, "text").call("pad_left", "a", 7, "+-*/").expect("*/+-*/a")
 	module(t, "text").call("pad_right", "a", 7, "+-*/").expect("a+-*/+-")
+}
+
+func TestTextJoin(t *testing.T) {
+	module(t, "text").call("join", ARR{"a", "b", "c"}, ", ").expect("a, b, c")
+	module(t, "text").call("join", IARR{"a", "b"}, "-").expect("a-b")
+	module(t, "text").call("join", ARR{}, ",").expect("")
+	module(t, "text").call("join", ARR{"a"}, ",").expect("a")
+	module(t, "text").call("join", ARR{1, "b", true, 'c'}, "").
+		expect("1btruec")
+
+	curMaxStringLen := tengo.MaxStringLen
+	defer func() { tengo.MaxStringLen = curMaxStringLen }()
+	tengo.MaxStringLen = 5
+	module(t, "text").call("join", ARR{"ab", "cd"}, "-").expect("ab-cd")
+	module(t, "text").call("join", ARR{"ab", "cd"}, "--").
+		expectErr(tengo.ErrStringLimit)
+	module(t, "text").call("join", ARR{"abc", "def"}, "").
+		expectErr(tengo.ErrStringLimit)
+}
+
+func TestTextPad(t *testing.T) {
+	module(t, "text").call("pad_left", "ab", 4).expect("  ab")
+	module(t, "text").call("pad_right", "ab", 4).expect("ab  ")
+	module(t, "text").call("pad_left", "ab", 5, "").expect("ab")
+	module(t, "text").call("pad_right", "ab", 5, "").expect("ab")
+	module(t, "text").call("pad_left", "abc", 2, "x").expect("abc")
+	module(t, "text").call("pad_right", "abc", 3, "x").expect("abc")
+
+	curMaxStringLen := tengo.MaxStringLen
+	defer func() { tengo.MaxStringLen = curMaxStringLen }()
+	tengo.MaxStringLen = 10
+	module(t, "text").call("pad_left", "a", 10, "x").expect("xxxxxxxxxa")
+	module(t, "text").call("pad_right", "a", 10, "x").expect("axxxxxxxxx")
+	module(t, "text").call("pad_left", "a", 11, "x").
+		expectErr(tengo.ErrStringLimit)
+	module(t, "text").call("pad_right", "a", 11, "x").
+		expectErr(tengo.ErrStringLimit)
+}
+
+func TestTextFormatParse(t *testing.T) {
+	module(t, "text").call("format_float", 1.5, "e", 2, 64).expect("1.50e+00")
+	module(t, "text").call("format_float", 0.1, "g", -1, 32).expect("0.1")
+	module(t, "text").call("format_int", 255, 16).expect("ff")
+	module(t, "text").call("format_int", 5, 2).expect("101")
+	module(t, "text").call("format_int", 35, 36).expect("z")
+	module(t, "text").call("parse_bool", "T").expect(true)
+	module(t, "text").call("parse_bool", "FALSE").expect(false)
+	module(t, "text").call("parse_float", "1e3", 64).expect(1000.0)
+	module(t, "text").call("parse_float", "0.5", 32).expect(0.5)
+	module(t, "text").call("parse_int", "ff", 16, 64).expect(255)
+	module(t, "text").call("parse_int", "0x1f", 0, 64).expect(31)
+	module(t, "text").call("parse_int", "-101", 2, 8).expect(-5)
+}
+
+func TestTextArgErrors(t *testing.T) {
+	wrongNum := tengo.ErrWrongNumArguments
+	undefined := tengo.UndefinedValue
+	invalidString := func(name string) error {
+		return invalidArg(name, "string(compatible)", "undefined")
+	}
+	invalidInt := func(name string) error {
+		return invalidArg(name, "int(compatible)", "string")
+	}
+
+	cases := []argErrorCase{
+		{"re_match", ARR{"a"}, wrongNum},
+		{"re_match", ARR{undefined, "a"}, invalidString("first")},
+		{"re_match", ARR{"a", undefined}, invalidString("second")},
+		{"re_find", ARR{"a"}, wrongNum},
+		{"re_find", ARR{"a", "a", 1, 1}, wrongNum},
+		{"re_find", ARR{undefined, "a"}, invalidString("first")},
+		{"re_find", ARR{"a", undefined}, invalidString("second")},
+		{"re_find", ARR{"a", "a", "x"}, invalidInt("third")},
+		{"re_replace", ARR{"a", "a"}, wrongNum},
+		{"re_replace", ARR{undefined, "a", "b"}, invalidString("first")},
+		{"re_replace", ARR{"a", undefined, "b"}, invalidString("second")},
+		{"re_replace", ARR{"a", "a", undefined}, invalidString("third")},
+		{"re_split", ARR{"a"}, wrongNum},
+		{"re_split", ARR{"a", "a", 1, 1}, wrongNum},
+		{"re_split", ARR{undefined, "a"}, invalidString("first")},
+		{"re_split", ARR{"a", undefined}, invalidString("second")},
+		{"re_split", ARR{"a", "a", "x"}, invalidInt("third")},
+		{"re_compile", ARR{}, wrongNum},
+		{"re_compile", ARR{"a", "a"}, wrongNum},
+		{"re_compile", ARR{undefined}, invalidString("first")},
+		{"join", ARR{ARR{"a"}}, wrongNum},
+		{"join", ARR{ARR{"a"}, ",", ","}, wrongNum},
+		{"join", ARR{"a", ","}, invalidArg("first", "array", "string")},
+		{"join", ARR{ARR{"a", undefined}, ","}, invalidString("first[1]")},
+		{"join", ARR{IARR{undefined}, ","}, invalidString("first[0]")},
+		{"join", ARR{ARR{"a"}, undefined}, invalidString("second")},
+		{"replace", ARR{"a", "a", "b"}, wrongNum},
+		{"replace", ARR{undefined, "a", "b", 1}, invalidString("first")},
+		{"replace", ARR{"a", undefined, "b", 1}, invalidString("second")},
+		{"replace", ARR{"a", "a", undefined, 1}, invalidString("third")},
+		{"replace", ARR{"a", "a", "b", "x"}, invalidInt("fourth")},
+		{"substr", ARR{"a"}, wrongNum},
+		{"substr", ARR{"a", 0, 1, 2}, wrongNum},
+		{"substr", ARR{undefined, 0}, invalidString("first")},
+		{"substr", ARR{"a", "x"}, invalidInt("second")},
+		{"substr", ARR{"a", 0, "x"}, invalidInt("third")},
+		{"format_bool", ARR{}, wrongNum},
+		{"format_bool", ARR{true, true}, wrongNum},
+		{"format_bool", ARR{1}, invalidArg("first", "bool", "int")},
+		{"format_bool", ARR{"true"}, invalidArg("first", "bool", "string")},
+		{"format_float", ARR{1.5, "f", 2}, wrongNum},
+		{"format_float", ARR{1, "f", 2, 64}, invalidArg("first", "float", "int")},
+		{"format_float", ARR{1.5, undefined, 2, 64}, invalidString("second")},
+		{"format_float", ARR{1.5, "f", "x", 64}, invalidInt("third")},
+		{"format_float", ARR{1.5, "f", 2, "x"}, invalidInt("fourth")},
+		{"format_int", ARR{1}, wrongNum},
+		{"format_int", ARR{1.5, 10}, invalidArg("first", "int", "float")},
+		{"format_int", ARR{1, "x"}, invalidInt("second")},
+		{"parse_bool", ARR{}, wrongNum},
+		{"parse_bool", ARR{"true", "true"}, wrongNum},
+		{"parse_bool", ARR{1}, invalidArg("first", "string", "int")},
+		{"parse_float", ARR{"1.5"}, wrongNum},
+		{"parse_float", ARR{1.5, 64}, invalidArg("first", "string", "float")},
+		{"parse_float", ARR{"1.5", "x"}, invalidInt("second")},
+		{"parse_int", ARR{"1", 10}, wrongNum},
+		{"parse_int", ARR{1, 10, 64}, invalidArg("first", "string", "int")},
+		{"parse_int", ARR{"1", "x", 64}, invalidInt("second")},
+		{"parse_int", ARR{"1", 10, "x"}, invalidInt("third")},
+	}
+	for _, fn := range []string{"pad_left", "pad_right"} {
+		cases = append(cases,
+			argErrorCase{fn, ARR{"a"}, wrongNum},
+			argErrorCase{fn, ARR{"a", 3, "x", "x"}, wrongNum},
+			argErrorCase{fn, ARR{undefined, 3}, invalidString("first")},
+			argErrorCase{fn, ARR{"a", "x"}, invalidInt("second")},
+			argErrorCase{fn, ARR{"a", 3, undefined}, invalidString("third")},
+		)
+	}
+	expectArgErrors(t, "text", cases)
 }
