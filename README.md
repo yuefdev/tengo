@@ -70,6 +70,33 @@ _* [fibt(35)](https://github.com/d5/tengobench/blob/master/code/fibtc.tengo):
 _* **Go** does not read the source code from file, while all other cases do_  
 _* See [here](https://github.com/d5/tengobench) for commands/codes used_
 
+`bench_test.go` holds the Go benchmarks every change is measured against:
+recursive and tail calls, loops, closures, arrays, maps and strings, stdlib
+calls, and compilation. A change must not slow any of them beyond
+[benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat)'s noise.
+
+```
+git checkout master && make bench > old.txt
+git checkout my-branch && make bench > new.txt
+go run golang.org/x/perf/cmd/benchstat@latest old.txt new.txt
+```
+
+`make bench BENCH=Fib COUNT=20` runs a subset.
+
+Where `(*VM).run` lands in the binary can move Fib, FibTailCall, Loop and
+Closure by a few percent on some machines. A change touches a benchmark's
+path when it changes any code the benchmark times, such as the VM, an
+object's methods or the compiler, or the bytecode the compiler emits for
+the benchmark's script. If a benchmark moves after a change that touches
+neither, compare the two binaries, and treat the move as noise when only
+the function's address changed:
+
+```
+git checkout master && go test -c -o old.test .
+git checkout my-branch && go test -c -o new.test .
+go tool nm -size old.test new.test | grep 'VM).run$'
+```
+
 ## Quick Start
 
 ```

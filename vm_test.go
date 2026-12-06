@@ -721,10 +721,32 @@ func TestBuiltinFunction(t *testing.T) {
 		nil, `foo {a: {b: {c: [1, 2, 3]}}}`)
 	expectRun(t, `out = format("%v", [1, [2, [3, 4]]])`,
 		nil, `[1, [2, [3, 4]]]`)
+	// one argument is formatted too
+	expectRun(t, `out = format("100%%")`, nil, "100%")
+	expectRun(t, `out = format("%d")`, nil, "%!d(MISSING)")
+	// %v takes width, precision and flags as the type's own verb does
+	expectRun(t, `out = format("[%.1v] [%05v] [%.2v] [%6v]", 12345, -5, 3.14159, 1.5)`,
+		nil, "[12345] [-0005] [3.14] [   1.5]")
+	expectRun(t, `out = format("%v %v %v %v", 1.5, 1e21, "s", true)`,
+		nil, `1.5 1000000000000000000000 "s" true`)
+	// a char takes the integer verbs
+	expectRun(t, `out = format("[%c] [%d] [%U] [%q] [%v] [%3v]", 'x', 'x', 'x', 'x', 'x', 'x')`,
+		nil, "[x] [120] [U+0078] ['x'] [x] [  x]")
+	// a bad verb names the type, and bytes report theirs
+	expectRun(t, `out = format("[%c] [%z]", bytes("ab"), 1)`,
+		nil, "[%!c(bytes=ab)] [%!z(int=1)]")
+	// %#g counts significant digits from the first non-zero one
+	expectRun(t, `out = format("[%#g] [%#.3g]", 0.0001234, 0.001)`,
+		nil, "[0.000123400] [0.00100]")
+	expectRun(t, `out = format("[%#g] [%#.3g]", 0.0, 0.0)`,
+		nil, "[0.00000] [0.00]")
 
 	tengo.MaxStringLen = 9
 	expectError(t, `format("%s", "1234567890")`,
 		nil, "exceeding string size limit")
+	expectRun(t, `out = format("%x", "abcd")`, nil, "61626364")
+	expectError(t, `format("%x", "abcde")`, nil, "exceeding string size limit")
+	expectError(t, `format("% #X", "abcd")`, nil, "exceeding string size limit")
 	tengo.MaxStringLen = 2147483647
 
 	// delete
@@ -915,6 +937,7 @@ func TestBytesN(t *testing.T) {
 	expectRun(t, `out = bytes(0)`, nil, make([]byte, 0))
 	expectRun(t, `out = bytes(10)`, nil, make([]byte, 10))
 	expectError(t, `bytes(11)`, nil, "bytes size limit")
+	expectErrorIs(t, `bytes(-1)`, nil, tengo.ErrIndexOutOfBounds)
 
 	tengo.MaxBytesLen = 1000
 	expectRun(t, `out = bytes(1000)`, nil, make([]byte, 1000))
@@ -1111,6 +1134,15 @@ export func() {
 	return b + "foo"
 }`), "Runtime Error: invalid operation: int + string\n\tat mod2:4:9")
 
+	// an error points at the expression, and names the container
+	expectError(t, `a := 1
+b := -"s"`, nil, "Runtime Error: invalid operation: -string\n\tat test:2:6")
+	expectError(t, `b := "s"
+c := -(
+  b)`, nil, "Runtime Error: invalid operation: -string\n\tat test:2:6")
+	expectError(t, `x := 5; y := x["key"]`, nil,
+		"Runtime Error: not indexable: int\n\tat test:1:14")
+
 	expectError(t, `a := [1, 2, 3]; b := a[:"invalid"];`, nil,
 		"Runtime Error: invalid slice index type: string")
 	expectError(t, `a := immutable([4, 5, 6]); b := a[:false];`, nil,
@@ -1119,6 +1151,21 @@ export func() {
 		"Runtime Error: invalid slice index type: float")
 	expectError(t, `a := bytes("world"); b := a[:time(1)];`, nil,
 		"Runtime Error: invalid slice index type: time")
+}
+
+func TestCompiledFunctionCall(t *testing.T) {
+	// a compiled function needs the VM, so Go code gets an error, not nothing
+	called := false
+	s := tengo.NewScript([]byte(`out := call(func() { return 1 })`))
+	require.NoError(t, s.Add("call", &tengo.UserFunction{
+		Value: func(args ...tengo.Object) (tengo.Object, error) {
+			called = args[0].CanCall()
+			return args[0].Call()
+		},
+	}))
+	_, err := s.Run()
+	require.True(t, called)
+	require.True(t, errors.Is(err, tengo.ErrCompiledFunctionCall), err)
 }
 
 func TestVMErrorUnwrap(t *testing.T) {
@@ -1247,12 +1294,32 @@ func TestForIn(t *testing.T) {
 		nil, 9) // _, value
 	expectRun(t, `out = ""; func() { for k, v in {a:2,b:3,c:4} { out = k; if v==3 { break } } }()`,
 		nil, "b") // key, value
+	expectRun(t, `out = 0; m := {a:2,b:3,c:4}; for k, v in m { m = {}; out += v }`,
+		nil, 9) // reassigning the variable keeps iterating the old map
+	expectRun(t, `out = 0; m := {a:2,b:3,c:4}; for k, v in m { delete(m, "a"); delete(m, "b"); delete(m, "c"); out++ }`,
+		nil, 1) // deleted keys are skipped
+	expectRun(t, `out = 0; m := {a:2,b:3,c:4}; for k, v in m { delete(m, k); out += v }`,
+		nil, 9) // a key deleted on its own turn changes nothing
 
 	// string
 	expectRun(t, `out = ""; for c in "abcde" { out += c }`,
 		nil, "abcde")
 	expectRun(t, `out = ""; for i, c in "abcde" { if i == 2 { continue }; out += c }`,
 		nil, "abde")
+
+	// bytes
+	expectRun(t, `out = 0; for b in bytes("ab") { out += b }`,
+		nil, 195)
+	expectRun(t, `out = 0; for i, b in bytes("ab") { out += i * 1000 + b }`,
+		nil, 1195)
+	expectRun(t, `out = 0; for i, _ in bytes(3) { out += i }`,
+		nil, 3)
+
+	// undefined
+	expectRun(t, `for k, v in undefined { out = 1 }`,
+		nil, tengo.UndefinedValue)
+	expectRun(t, `out = 0; for x in {}.missing { out = 1 }`,
+		nil, 0)
 }
 
 func TestFor(t *testing.T) {
@@ -2426,6 +2493,34 @@ func TestIndexAssignable(t *testing.T) {
 		Opts().Symbol("arr", strArr()).Skip2ndPass(), "invalid index type")
 }
 
+func TestIndexAssignSelectorErrors(t *testing.T) {
+	expectError(t, `a := [[1]]; a["x"][0] = 2`, nil,
+		"Runtime Error: invalid index type: string")
+	expectError(t, `func() { a := [[1]]; a["x"][0] = 2 }()`, nil,
+		"Runtime Error: invalid index type: string")
+	expectError(t, `func() { a := [[1]]; func() { a["x"][0] = 2 }() }()`, nil,
+		"Runtime Error: invalid index type: string")
+	expectError(t, `a := {b: {c: 1}}; a[undefined].c = 2`, nil,
+		"Runtime Error: invalid index type: undefined")
+	expectError(t, `a := [{b: 1}]; a[1.5].b = 2`, nil,
+		"Runtime Error: invalid index type: float")
+
+	expectError(t, `e := error([1]); e.message[0] = 2`, nil,
+		"Runtime Error: invalid index on error")
+	expectError(t, `func() { e := error([1]); e.message[0] = 2 }()`, nil,
+		"Runtime Error: invalid index on error")
+
+	strArr := func() *StringArray {
+		return &StringArray{Value: []string{"one", "two", "three"}}
+	}
+	expectError(t, `arr[5][0] = "x"`,
+		Opts().Symbol("arr", strArr()).Skip2ndPass(),
+		"Runtime Error: index out of bounds")
+	expectErrorIs(t, `arr[5][0] = "x"`,
+		Opts().Symbol("arr", strArr()).Skip2ndPass(),
+		tengo.ErrIndexOutOfBounds)
+}
+
 func TestInteger(t *testing.T) {
 	expectRun(t, `out = 5`, nil, 5)
 	expectRun(t, `out = 10`, nil, 10)
@@ -2449,6 +2544,11 @@ func TestInteger(t *testing.T) {
 
 	expectRun(t, `out = 9 + '0'`, nil, '9')
 	expectRun(t, `out = '9' - 5`, nil, '4')
+
+	expectErrorIs(t, `a := 0; b := 5 / a`, nil, tengo.ErrDivisionByZero)
+	expectErrorIs(t, `a := 0; b := 5 % a`, nil, tengo.ErrDivisionByZero)
+	expectErrorIs(t, `a := 5; a /= 0`, nil, tengo.ErrDivisionByZero)
+	expectRun(t, `out = 5.0 / 0`, nil, math.Inf(1))
 }
 
 type StringArrayIterator struct {
@@ -2855,6 +2955,131 @@ func TestBangOperator(t *testing.T) {
 	expectRun(t, `out = !!true`, nil, true)
 	expectRun(t, `out = !!false`, nil, false)
 	expectRun(t, `out = !!5`, nil, true)
+}
+
+func TestCyclicValues(t *testing.T) {
+	// printing
+	expectRun(t, `a := [0]; a[0] = a; out = string(a)`, nil, "[[...]]")
+	expectRun(t, `m := {}; m.self = m; out = string(m)`, nil, "{self: {...}}")
+	expectRun(t, `a := [0]; m := {a: a}; a[0] = m; out = string(a)`,
+		nil, "[{a: [...]}]")
+	expectRun(t, `e := error([0]); e.value[0] = e; out = string(e)`,
+		nil, "error: [error: ...]")
+	expectRun(t, `x := [1]; out = string([x, x])`, nil, "[[1], [1]]")
+
+	// equality
+	expectRun(t, `a := [0]; a[0] = a; out = a == a`, nil, true)
+	expectRun(t, `a := [0]; a[0] = a; b := [0]; b[0] = b; out = a == b`,
+		nil, true)
+	expectRun(t, `a := [0]; a[0] = a; b := [[0]]; out = a == b`, nil, false)
+	expectRun(t, `m := {}; m.self = m; n := {}; n.self = n; out = m == n`,
+		nil, true)
+	expectRun(t, `a := [0, 0]; a[0] = a; a[1] = a; out = a == a`, nil, true)
+	expectRun(t, `m := {}; m.a = m; m.b = m; n := {}; n.a = n; n.b = n; out = m == n`,
+		nil, true)
+	expectRun(t, `a := [0]; a[0] = a; out = a != immutable([a])`, nil, false)
+
+	// copying keeps the cycle inside the copy
+	expectRun(t, `a := [0]; a[0] = a; c := copy(a); x := c[0]; x[0] = 7; out = [c[0], string(a)]`,
+		nil, ARR{7, "[[...]]"})
+	expectRun(t, `m := {}; m.self = m; c := copy(m); c.self.k = 1; out = [c.k, m.k]`,
+		nil, ARR{1, tengo.UndefinedValue})
+	expectRun(t, `e := error([0]); e.value[0] = e; c := copy(e); out = string(c)`,
+		nil, "error: [error: ...]")
+
+	// a path deeper than its stack array still finds the cycle
+	expectRun(t, `a := [0]; b := a; for i := 0; i < 20; i++ { b[0] = [0]; b = b[0] }; b[0] = a; out = a == copy(a)`,
+		nil, true)
+}
+
+func TestCyclicValuesToGo(t *testing.T) {
+	a := &tengo.Array{Value: []tengo.Object{nil, &tengo.Int{Value: 1}}}
+	a.Value[0] = a
+	m := &tengo.Map{Value: map[string]tengo.Object{}}
+	m.Value["self"] = m
+	m.Value["a"] = a
+
+	require.Equal(t, 3, tengo.CountObjects(m))
+
+	// a container converts to nil where it recurs
+	require.True(t, reflect.DeepEqual(
+		[]interface{}{nil, int64(1)}, tengo.ToInterface(a)))
+	require.True(t, reflect.DeepEqual(map[string]interface{}{
+		"self": nil,
+		"a":    []interface{}{nil, int64(1)},
+	}, tengo.ToInterface(m)))
+
+	// so the host can hand the value back
+	s := tengo.NewScript([]byte(`a := [0]; a[0] = a; m := {}; m.self = m; b := 0; n := 0`))
+	c, err := s.Run()
+	require.NoError(t, err)
+	require.NoError(t, c.Set("b", c.Get("a").Value()))
+	require.NoError(t, c.Set("n", c.Get("m").Value()))
+
+	e := &tengo.Error{}
+	e.Value = e
+	require.Equal(t, "error: error: ...", e.String())
+	require.Equal(t, "error", (&tengo.Error{}).Copy().String())
+}
+
+func TestDeepValues(t *testing.T) {
+	// a deep path stays linear: 100k levels took seconds when every level
+	// scanned the whole path
+	deep := tengo.Object(&tengo.Array{})
+	for i := 0; i < 100000; i++ {
+		deep = &tengo.Array{Value: []tengo.Object{deep}}
+	}
+	c := deep.Copy()
+	require.True(t, deep.Equals(c))
+	require.Equal(t, 100001, tengo.CountObjects(deep))
+	require.NotNil(t, tengo.ToInterface(deep))
+}
+
+func TestAliasing(t *testing.T) {
+	// concatenation writes only into capacity no other array has written to
+	expectRun(t, `a := [1, 2, 3]; p := a + [9]; q := a + [8]; out = [p, q]`,
+		nil, ARR{ARR{1, 2, 3, 9}, ARR{1, 2, 3, 8}})
+	expectRun(t, `a := [1, 2, 3, 4, 5, 6]; x := a[0:3] + [9]; out = [a, x]`,
+		nil, ARR{ARR{1, 2, 3, 4, 5, 6}, ARR{1, 2, 3, 9}})
+	expectRun(t, `a := []; for i := 0; i < 100; i++ { a += [i] }; out = len(a) + a[99]`,
+		nil, 199)
+	expectRun(t, `b := bytes("abcdef"); x := b[0:3] + bytes("XYZ"); out = string(b)`,
+		nil, "abcdef")
+	expectRun(t, `b := bytes("abc"); p := b + bytes("1"); q := b + bytes("2"); out = string(p) + string(q)`,
+		nil, "abc1abc2")
+
+	// nothing reaches an immutable array's storage
+	spare := func() *tengo.ImmutableArray {
+		v := make([]tengo.Object, 3, 10)
+		for i := range v {
+			v[i] = &tengo.Int{Value: int64(i)}
+		}
+		return &tengo.ImmutableArray{Value: v}
+	}
+	expectRun(t, `m := append(imm, 3); m[0] = 100; out = imm`,
+		Opts().Symbol("imm", spare()).Skip2ndPass(), IARR{0, 1, 2})
+	expectRun(t, `m := imm + immutable([3]); m[0] = 100; out = imm`,
+		Opts().Symbol("imm", spare()).Skip2ndPass(), IARR{0, 1, 2})
+	expectRun(t, `m := imm[:]; m[0] = 100; out = imm`,
+		Opts().Symbol("imm", spare()).Skip2ndPass(), IARR{0, 1, 2})
+	expectRun(t, `g := freeze([1, 2, 3]); h := g[1:]; h[0] = "m"; out = g`,
+		nil, IARR{1, 2, 3})
+
+	// immutable takes a snapshot, which freeze can then share
+	expectRun(t, `a := [1, 2]; b := immutable(a); a[0] = 9; out = b`,
+		nil, IARR{1, 2})
+	expectRun(t, `m := {x: 1}; n := immutable(m); m.x = 2; out = n.x`,
+		nil, 1)
+	expectRun(t, `a := [1]; f := freeze(immutable(a)); a[0] = 2; out = f`,
+		nil, IARR{1})
+	expectRun(t, `out = immutable([1, [2]])`, nil, IARR{1, ARR{2}})
+	expectRun(t, `out = immutable({a: 1}).a`, nil, 1)
+	expectError(t, `a := immutable([1]); a[0] = 2`, nil, "not index-assignable")
+
+	// export is immutable() too, so a module exports a snapshot
+	expectRun(t, `c := import("counter"); c.inc(); out = c.n`,
+		Opts().Module("counter",
+			`m := {n: 0}; m.inc = func() { m.n += 1 }; export m`), 0)
 }
 
 func TestObjectsLimit(t *testing.T) {
@@ -3387,6 +3612,40 @@ out = x.at([1, 2, 3], 0)
 func TestVMStackOverflow(t *testing.T) {
 	expectError(t, `f := func() { return f() + 1 }; f()`,
 		nil, "stack overflow")
+	expectErrorIs(t, `f := func(n) { if n == 0 { return 0 }; return 1 + f(n-1) }; f(900)`,
+		nil, tengo.ErrStackOverflow)
+	expectErrorIs(t, `a := []; for i := 0; i < 3000; i++ { a = append(a, i) }; f := func(...x) { return len(x) }; f(a...)`,
+		nil, tengo.ErrStackOverflow)
+	expectErrorIs(t, `a := [0`+strings.Repeat(",0", tengo.StackSize)+`]`,
+		nil, tengo.ErrStackOverflow)
+	expectRun(t, `f := func(n) { if n == 0 { return 0 }; return 1 + f(n-1) }; out = f(500)`,
+		nil, 500)
+
+	// a host panic on a full stack stays the host's panic
+	spread := func(n int) error {
+		items := make([]interface{}, n)
+		for i := range items {
+			items[i] = 0
+		}
+		s := tengo.NewScript([]byte(`boom(a...)`))
+		require.NoError(t, s.Add("a", items))
+		require.NoError(t, s.Add("boom", &tengo.UserFunction{
+			Value: func(...tengo.Object) (tengo.Object, error) {
+				panic("host bug")
+			},
+		}))
+		c, err := s.Compile()
+		require.NoError(t, err)
+		return c.Run()
+	}
+	panicked := func(n int) (r interface{}) {
+		defer func() { r = recover() }()
+		_ = spread(n)
+		return nil
+	}
+	require.Equal(t, "host bug", panicked(tengo.StackSize-2))
+	require.Equal(t, "host bug", panicked(tengo.StackSize-1))
+	require.True(t, errors.Is(spread(tengo.StackSize), tengo.ErrStackOverflow))
 }
 
 func TestString(t *testing.T) {
@@ -3489,6 +3748,29 @@ func TestString(t *testing.T) {
 	expectError(t, `"foo" - "bar"`, nil, "invalid operation")
 }
 
+func TestVMReuse(t *testing.T) {
+	// the second run starts without the first run's error
+	src := `out = fail ? undefined() : 7`
+	st := tengo.NewSymbolTable()
+	fail := st.Define("fail")
+	out := st.Define("out")
+	fileSet := parser.NewFileSet()
+	srcFile := fileSet.AddFile("test", -1, len(src))
+	file, err := parser.NewParser(srcFile, []byte(src), nil).ParseFile()
+	require.NoError(t, err)
+	c := tengo.NewCompiler(srcFile, st, nil, nil, nil)
+	require.NoError(t, c.Compile(file))
+
+	globals := make([]tengo.Object, tengo.GlobalsSize)
+	globals[fail.Index] = tengo.TrueValue
+	v := tengo.NewVM(c.Bytecode(), globals, -1)
+	require.Error(t, v.Run())
+
+	globals[fail.Index] = tengo.FalseValue
+	require.NoError(t, v.Run())
+	require.Equal(t, &tengo.Int{Value: 7}, globals[out.Index])
+}
+
 func TestTailCall(t *testing.T) {
 	expectRun(t, `
 	fac := func(n, a) {
@@ -3579,6 +3861,37 @@ iter := func(n, max) {
 iter(0, 9999)
 out = c 
 `, nil, 9999)
+
+	// a caller that uses the value costs one more frame, not one per call
+	expectRun(t, `
+c := 0
+iter := func(n, max) {
+	if n == max {
+		return
+	}
+	c++
+	iter(n+1, max)
+}
+out = is_undefined(iter(0, 9999)) ? c : -1
+`, nil, 9999)
+
+	// a tail call whose value the caller pops returns undefined
+	expectRun(t, `f := func(n) { if n == 0 { return 42 }; f(n-1) }; out = f(1)`,
+		nil, tengo.UndefinedValue)
+	expectRun(t, `f := func(n) { if n == 0 { return 42 }; f(n-1); return }; out = f(3)`,
+		nil, tengo.UndefinedValue)
+	expectRun(t, `f := func(n) { if n == 0 { return 42 }; return f(n-1) }; out = f(3)`,
+		nil, 42)
+	// whichever link pops the value, the whole chain returns undefined
+	expectRun(t, `f := func(n) { if n == 0 { return 42 }; if n == 2 { return f(n-1) }; f(n-1) }; out = f(3)`,
+		nil, tengo.UndefinedValue)
+	expectRun(t, `f := func(n) { if n == 0 { return 42 }; if n == 3 { return f(n-1) }; f(n-1) }; out = f(3)`,
+		nil, tengo.UndefinedValue)
+	expectRun(t, `f := func(n) { if n == 0 { return 42 }; if n < 3 { return f(n-1) }; f(n-1) }; out = f(3)`,
+		nil, tengo.UndefinedValue)
+	// a later call in the same frame slot returns its own value
+	expectRun(t, `f := func(n) { if n == 0 { return 42 }; f(n-1) }; f(2); g := func() { return 7 }; out = g()`,
+		nil, 7)
 }
 
 // tail call with free vars

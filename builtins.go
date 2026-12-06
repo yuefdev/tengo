@@ -434,10 +434,6 @@ func builtinFormat(args ...Object) (Object, error) {
 			Found:    args[0].TypeName(),
 		}
 	}
-	if numArgs == 1 {
-		// okay to return 'format' directly as String is immutable
-		return format, nil
-	}
 	s, err := Format(format.Value, args[1:]...)
 	if err != nil {
 		return nil, err
@@ -552,6 +548,9 @@ func builtinBytes(args ...Object) (Object, error) {
 
 	// bytes(N) => create a new bytes with given size N
 	if n, ok := args[0].(*Int); ok {
+		if n.Value < 0 {
+			return nil, ErrIndexOutOfBounds
+		}
 		if n.Value > int64(MaxBytesLen) {
 			return nil, ErrBytesLimit
 		}
@@ -597,7 +596,7 @@ func builtinAppend(args ...Object) (Object, error) {
 	case *Array:
 		return &Array{Value: append(arg.Value, args[1:]...)}, nil
 	case *ImmutableArray:
-		return &Array{Value: append(arg.Value, args[1:]...)}, nil
+		return &Array{Value: concatObjects(arg.Value, args[1:])}, nil
 	default:
 		return nil, ErrInvalidArgumentType{
 			Name:     "first",

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,6 +49,20 @@ func TestScript_Remove(t *testing.T) {
 	require.True(t, s.Remove("b")) // b is removed
 	_, err = s.Compile()           // should not compile because b is undefined
 	require.Error(t, err)
+	require.False(t, s.Remove("b"))
+	require.False(t, s.Remove("never_added"))
+}
+
+func TestScript_AddUnsupportedType(t *testing.T) {
+	s := tengo.NewScript([]byte(`a := b`))
+	require.NoError(t, s.Add("b", 1))
+	err := s.Add("b", make(chan int))
+	require.Error(t, err)
+	require.True(t, strings.HasPrefix(err.Error(), "cannot convert to object"),
+		"%v", err)
+	c, err := s.Run()
+	require.NoError(t, err)
+	compiledGet(t, c, "a", int64(1))
 }
 
 func TestScript_Run(t *testing.T) {
@@ -541,6 +556,66 @@ func (n *customNumber) binaryOpInt(op token.Token, rhs *tengo.Int) (tengo.Object
 	return nil, tengo.ErrInvalidOperator
 }
 
+type importFunc func(string) (interface{}, error)
+
+func (f importFunc) Import(name string) (interface{}, error) { return f(name) }
+
+func TestScript_ImportValue(t *testing.T) {
+	compile := func(v interface{}) (*tengo.Compiled, error) {
+		mods := tengo.NewModuleMap()
+		mods.Add("cfg", importFunc(func(string) (interface{}, error) {
+			return v, nil
+		}))
+		s := tengo.NewScript([]byte(`cfg := import("cfg"); out := cfg.a`))
+		s.SetImports(mods)
+		return s.Compile()
+	}
+
+	// an Object other than a builtin module's map is kept as a constant
+	c, err := compile(&tengo.Map{Value: map[string]tengo.Object{
+		"a": &tengo.Int{Value: 1},
+	}})
+	require.NoError(t, err)
+	require.NoError(t, c.Run())
+	require.Equal(t, int64(1), c.Get("out").Int64())
+
+	_, err = compile("not an object")
+	require.Error(t, err)
+	require.True(t, strings.Contains(err.Error(),
+		"invalid import value type: string"), err.Error())
+}
+
+func TestScript_TooManyVariables(t *testing.T) {
+	// exactly GlobalsSize globals fit, defined by the script or added
+	var src strings.Builder
+	for i := 0; i < tengo.GlobalsSize; i++ {
+		fmt.Fprintf(&src, "g%d := %d\n", i, i)
+	}
+	c, err := tengo.NewScript([]byte(src.String())).Compile()
+	require.NoError(t, err)
+	require.NoError(t, c.Run())
+	require.Equal(t, int64(tengo.GlobalsSize-1),
+		c.Get(fmt.Sprintf("g%d", tengo.GlobalsSize-1)).Int64())
+
+	s := tengo.NewScript([]byte(`out := v0 + 1`))
+	for i := 0; i < tengo.GlobalsSize-1; i++ {
+		require.NoError(t, s.Add(fmt.Sprintf("v%d", i), i))
+	}
+	c, err = s.Compile()
+	require.NoError(t, err)
+	require.NoError(t, c.Run())
+	require.Equal(t, int64(1), c.Get("out").Int64())
+
+	s = tengo.NewScript([]byte(`out := 1`))
+	for i := 0; i <= tengo.GlobalsSize; i++ {
+		require.NoError(t, s.Add(fmt.Sprintf("v%d", i), i))
+	}
+	_, err = s.Compile()
+	require.Error(t, err)
+	require.True(t, strings.Contains(err.Error(), "too many variables"),
+		err.Error())
+}
+
 func TestScript_ImportError(t *testing.T) {
 	m := `
 	exp := import("expression")
@@ -664,4 +739,239 @@ data["b"] = 2
 
 	require.Equal(t, 1001, clone.Get("count").Int())
 	require.Equal(t, 2, len(clone.Get("data").Map()))
+}
+
+func TestScript_SetMaxAllocs(t *testing.T) {
+	s := tengo.NewScript([]byte(`a := [1, 2]; b := [a, 3]`))
+	s.SetMaxAllocs(2)
+	c, err := s.Compile()
+	require.NoError(t, err)
+	require.NoError(t, c.Run())
+	require.NoError(t, c.Run())
+
+	s.SetMaxAllocs(1)
+	_, err = s.Run()
+	require.True(t, errors.Is(err, tengo.ErrObjectAllocLimit), "%v", err)
+	require.NoError(t, c.Run())
+
+	s.SetMaxAllocs(0)
+	_, err = s.Run()
+	require.True(t, errors.Is(err, tengo.ErrObjectAllocLimit), "%v", err)
+
+	s.SetMaxAllocs(-1)
+	_, err = s.Run()
+	require.NoError(t, err)
+}
+
+func TestScript_EnableFileImport(t *testing.T) {
+	s := tengo.NewScript([]byte(`one := import("one"); out := one.fn("test")`))
+	s.SetImports(stdlib.GetModuleMap("text"))
+
+	_, err := s.Compile()
+	require.Error(t, err)
+	require.True(t, strings.Contains(err.Error(), "module 'one' not found"),
+		"%v", err)
+
+	require.NoError(t, s.SetImportDir("testdata/cli"))
+	_, err = s.Compile()
+	require.Error(t, err)
+
+	s.EnableFileImport(true)
+	c, err := s.Run()
+	require.NoError(t, err)
+	compiledGet(t, c, "out", "test one two three four five")
+
+	s.EnableFileImport(false)
+	_, err = s.Compile()
+	require.Error(t, err)
+}
+
+func TestScript_SetImportDir(t *testing.T) {
+	s := tengo.NewScript([]byte(`out := import("./two/four/four")`))
+	s.SetImports(stdlib.GetModuleMap("text"))
+	s.EnableFileImport(true)
+
+	_, err := s.Compile()
+	require.Error(t, err)
+
+	abs, err := filepath.Abs("testdata/cli")
+	require.NoError(t, err)
+	require.NoError(t, s.SetImportDir(abs))
+	_, err = s.Compile()
+	require.NoError(t, err)
+
+	require.NoError(t, s.SetImportDir("testdata"))
+	_, err = s.Compile()
+	require.Error(t, err)
+	require.True(t, strings.Contains(err.Error(),
+		filepath.Join("testdata", "two", "four", "four.tengo")), "%v", err)
+}
+
+func TestCompiled_Size(t *testing.T) {
+	small := compile(t, `a := 1`, nil)
+	large := compile(t, `
+a := 1
+b := "foo"
+c := func(x) { return x + a }
+d := c(2)`, nil)
+	require.True(t, small.Size() > 0)
+	require.True(t, large.Size() > small.Size(),
+		"%d <= %d", large.Size(), small.Size())
+
+	size := large.Size()
+	compiledRun(t, large)
+	require.Equal(t, size, large.Size())
+}
+
+func TestCompiled_CloneClosures(t *testing.T) {
+	run := func(c *tengo.Compiled) int64 {
+		require.NoError(t, c.Run())
+		return c.Get("out").Int64()
+	}
+	compile := func(src string) *tengo.Compiled {
+		s := tengo.NewScript([]byte(src))
+		for _, name := range []string{"counter", "inc", "get", "out"} {
+			require.NoError(t, s.Add(name, nil))
+		}
+		c, err := s.Compile()
+		require.NoError(t, err)
+		return c
+	}
+
+	// a clone gets its own copy of a captured variable
+	c := compile(`
+if is_undefined(counter) {
+	counter = func() { n := 0; return func() { n++; return n } }()
+}
+out = counter()`)
+	require.Equal(t, int64(1), run(c))
+	clone := c.Clone()
+	require.Equal(t, int64(2), run(clone))
+	require.Equal(t, int64(2), run(c))
+
+	// closures that shared a variable still share its copy
+	c = compile(`
+if is_undefined(inc) {
+	fs := func() {
+		n := 0
+		return [func() { n++ }, func() { return n }]
+	}()
+	inc = fs[0]
+	get = fs[1]
+}
+inc()
+out = get()`)
+	require.Equal(t, int64(1), run(c))
+	clone = c.Clone()
+	require.Equal(t, int64(2), run(clone))
+	require.Equal(t, int64(3), run(clone))
+	require.Equal(t, int64(2), run(c))
+}
+
+func TestCompiled_CloneImmutable(t *testing.T) {
+	s := tengo.NewScript([]byte(`out := is_immutable_map(cfg)`))
+	require.NoError(t, s.Add("cfg", &tengo.ImmutableMap{
+		Value: map[string]tengo.Object{"x": &tengo.Int{Value: 1}},
+	}))
+	require.NoError(t, s.Add("frozen", &tengo.ImmutableArray{
+		Value: []tengo.Object{&tengo.String{Value: "a"}},
+	}))
+	c, err := s.Compile()
+	require.NoError(t, err)
+
+	clone := c.Clone()
+	require.NoError(t, clone.Run())
+	require.True(t, clone.Get("out").Bool())
+	// nothing inside can change, so the clone shares it
+	require.True(t, clone.Get("frozen").Object() == c.Get("frozen").Object())
+
+	// a mutable value inside an immutable one is the clone's own copy
+	s = tengo.NewScript([]byte(`
+cfg.a[0] += 1
+e.value.x += 1
+ia[0][0] += 1
+out := cfg.a[0]*100 + e.value.x*10 + ia[0][0]`))
+	require.NoError(t, s.Add("cfg", &tengo.ImmutableMap{
+		Value: map[string]tengo.Object{
+			"a": &tengo.Array{Value: []tengo.Object{&tengo.Int{Value: 1}}},
+		},
+	}))
+	require.NoError(t, s.Add("e", &tengo.Error{
+		Value: &tengo.Map{Value: map[string]tengo.Object{"x": &tengo.Int{Value: 1}}},
+	}))
+	require.NoError(t, s.Add("ia", &tengo.ImmutableArray{
+		Value: []tengo.Object{
+			&tengo.Array{Value: []tengo.Object{&tengo.Int{Value: 1}}},
+		},
+	}))
+	c, err = s.Compile()
+	require.NoError(t, err)
+	clone = c.Clone()
+	require.NoError(t, clone.Run())
+	require.Equal(t, int64(222), clone.Get("out").Int64())
+	require.NoError(t, c.Run())
+	require.Equal(t, int64(222), c.Get("out").Int64())
+	require.True(t, clone.Get("cfg").Object() != c.Get("cfg").Object())
+}
+
+func TestCompiled_CloneReplaceBuiltinModule(t *testing.T) {
+	mods := tengo.NewModuleMap()
+	mods.AddBuiltinModule("m", map[string]tengo.Object{
+		"v": &tengo.String{Value: "orig"},
+	})
+	s := tengo.NewScript([]byte(`m := import("m"); out := m.v`))
+	s.SetImports(mods)
+	c, err := s.Compile()
+	require.NoError(t, err)
+
+	clone := c.Clone()
+	c.ReplaceBuiltinModule("m", map[string]tengo.Object{
+		"v": &tengo.String{Value: "replaced"},
+	})
+	require.NoError(t, clone.Run())
+	require.Equal(t, "orig", clone.Get("out").String())
+	require.NoError(t, c.Run())
+	require.Equal(t, "replaced", c.Get("out").String())
+}
+
+func TestCompiled_CloneStringIndex(t *testing.T) {
+	// clones share string constants, whose rune cache -race watches
+	c, err := tengo.NewScript([]byte(`out := "h\u00e9llo w\u00f6rld"[1]; for x in "\u00e9t\u00e9" {}`)).Compile()
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(c *tengo.Compiled) {
+			defer wg.Done()
+			require.NoError(t, c.Run())
+		}(c.Clone())
+	}
+	wg.Wait()
+}
+
+func TestCompiled_CloneErrorPosition(t *testing.T) {
+	// a closure, which the clone copies
+	s := tengo.NewScript([]byte(`
+if is_undefined(f) {
+	f = func() { n := 0; return func() { n++; return undefined() } }()
+} else {
+	f()
+}`))
+	require.NoError(t, s.Add("f", nil))
+	c, err := s.Compile()
+	require.NoError(t, err)
+	require.NoError(t, c.Run())
+
+	err = c.Clone().Run()
+	require.Error(t, err)
+	require.True(t, strings.Contains(err.Error(), "at (main):3:"), err.Error())
+	require.False(t, strings.Contains(err.Error(), "at -"), err.Error())
+
+	// copy() of a function keeps its positions too
+	_, err = tengo.NewScript([]byte(`
+f := func() { return undefined() }
+copy(f)()`)).Run()
+	require.Error(t, err)
+	require.True(t, strings.Contains(err.Error(), "at (main):2:"), err.Error())
+	require.False(t, strings.Contains(err.Error(), "at -"), err.Error())
 }
